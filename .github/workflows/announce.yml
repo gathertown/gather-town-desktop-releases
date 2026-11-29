@@ -1,0 +1,45 @@
+name: Announce Release
+
+on:
+  release:
+    types: [published]
+
+permissions: {}
+
+jobs:
+  announce:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Post to Slack
+        env:
+          # One or more Slack incoming webhook URLs, separated by commas or
+          # whitespace. Each webhook posts to one channel. This repo is public:
+          # never echo these values.
+          SLACK_WEBHOOK_URLS: ${{ secrets.SLACK_WEBHOOK_URL }}
+          TAG: ${{ github.event.release.tag_name }}
+          URL: ${{ github.event.release.html_url }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          if [ -z "$SLACK_WEBHOOK_URLS" ]; then
+            echo "SLACK_WEBHOOK_URL is not set, skipping post"
+            exit 0
+          fi
+
+          kind="release"
+          if [ "$PRERELEASE" = "true" ]; then kind="beta"; fi
+          payload=$(jq -n --arg text "Gather V1 desktop $kind <$URL|$TAG> is out" '{text: $text}')
+
+          # GitHub masks the whole secret, not the pieces after splitting.
+          urls=$(echo "$SLACK_WEBHOOK_URLS" | tr ',' ' ')
+          for u in $urls; do echo "::add-mask::$u"; done
+
+          failed=0
+          i=0
+          for u in $urls; do
+            i=$((i + 1))
+            if ! curl -sS --fail-with-body -o /dev/null -X POST -H 'Content-Type: application/json' --data "$payload" "$u"; then
+              echo "::error::webhook $i failed"
+              failed=1
+            fi
+          done
+          exit $failed
