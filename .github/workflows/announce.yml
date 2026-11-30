@@ -1,0 +1,88 @@
+name: Announce Release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+  copilot-requests: write
+
+jobs:
+  announce:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      # Read-only access to the private source repo, for the release notes.
+      - name: Generate GitHub App Token
+        id: app-token
+        continue-on-error: true
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.GATHER_ELECTRON_CI_CD_APP_ID }}
+          private-key: ${{ secrets.GATHER_ELECTRON_CI_CD_APP_PRIVATE_KEY }}
+          owner: gathertown
+          repositories: gather-town
+          permission-contents: read
+          permission-pull-requests: read
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      # This repo and its logs are public. The script never prints the notes or
+      # Copilot's output. A failure here still posts the announcement, without notes.
+      - name: Write release notes with Copilot
+        continue-on-error: true
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          RELEASES_REPO: ${{ github.repository }}
+          SOURCE_REPO: gathertown/gather-town
+          RELEASES_TOKEN: ${{ github.token }}
+          COPILOT_GITHUB_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          OUT_FILE: ${{ runner.temp }}/notes.md
+        run: |
+          npm install -g @github/copilot@1.0.112 >/dev/null
+          .github/scripts/release-notes.sh
+
+      - name: Post to Slack
+        env:
+          # One or more Slack incoming webhook URLs, separated by commas or
+          # whitespace. Each webhook posts to one channel. Never echo these values.
+          SLACK_WEBHOOK_URLS: ${{ secrets.SLACK_WEBHOOK_URL }}
+          TAG: ${{ github.event.release.tag_name }}
+          URL: ${{ github.event.release.html_url }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
+          NOTES_FILE: ${{ runner.temp }}/notes.md
+        run: |
+          if [ -z "$SLACK_WEBHOOK_URLS" ]; then
+            echo "SLACK_WEBHOOK_URL is not set, skipping post"
+            exit 0
+          fi
+
+          kind="release"
+          if [ "$PRERELEASE" = "true" ]; then kind="beta"; fi
+          text="Gather V1 desktop $kind <$URL|$TAG> is out"
+          if [ -s "$NOTES_FILE" ]; then
+            # Markdown links to Slack links.
+            notes=$(sed -E 's/\[([^]]+)\]\(([^)]+)\)/<\2|\1>/g' "$NOTES_FILE")
+            text="$text"$'\n\n'"$notes"
+          fi
+          payload=$(jq -n --arg text "$text" '{text: $text}')
+
+          # GitHub masks the whole secret, not the pieces after splitting.
+          urls=$(echo "$SLACK_WEBHOOK_URLS" | tr ',' ' ')
+          for u in $urls; do echo "::add-mask::$u"; done
+
+          failed=0
+          i=0
+          for u in $urls; do
+            i=$((i + 1))
+            if ! curl -sS --fail-with-body -o /dev/null -X POST -H 'Content-Type: application/json' --data "$payload" "$u"; then
+              echo "::error::webhook $i failed"
+              failed=1
+            fi
+          done
+          exit $failed
